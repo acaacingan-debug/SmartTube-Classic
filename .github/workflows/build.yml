@@ -13,13 +13,13 @@ jobs:
           java-version: 17
       - name: Ambil SmartTube dan pasang patch
         run: |
-          git clone https://github.com/yuliskov/SmartTube.git st
-          cd st
+          git clone https://github.com/yuliskov/SmartTube.git "$RUNNER_TEMP/st"
+          cd "$RUNNER_TEMP/st"
           git checkout 004262a120d95d906e7746d002360b1096e67dea
           git submodule update --init --recursive
-          git apply ../flatdark.patch
+          git apply "$GITHUB_WORKSPACE/flatdark.patch"
       - name: Build
-        working-directory: st
+        working-directory: ${{ runner.temp }}/st
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           chmod +x gradlew
@@ -27,4 +27,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: smarttube-flatdark-apk
-          path: st/smarttubetv/build/outputs/apk/stflatdark/debug/*.apk
+          path: ${{ runner.temp }}/st/smarttubetv/build/outputs/apk/stflatdark/debug/*.apk
