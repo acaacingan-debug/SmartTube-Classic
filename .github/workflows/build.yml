@@ -1,0 +1,30 @@
+name: Build FlatDark APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Ambil SmartTube dan pasang patch
+        run: |
+          git clone https://github.com/yuliskov/SmartTube.git st
+          cd st
+          git checkout 004262a120d95d906e7746d002360b1096e67dea
+          git submodule update --init --recursive
+          git apply ../flatdark.patch
+      - name: Build
+        working-directory: st
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          chmod +x gradlew
+          ./gradlew :smarttubetv:assembleStflatdarkDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smarttube-flatdark-apk
+          path: st/smarttubetv/build/outputs/apk/stflatdark/debug/*.apk
