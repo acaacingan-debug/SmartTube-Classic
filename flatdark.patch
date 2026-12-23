@@ -1,0 +1,1693 @@
+diff --git a/smarttubetv/build.gradle b/smarttubetv/build.gradle
+index fbc7070..f29e6b7 100644
+--- a/smarttubetv/build.gradle
++++ b/smarttubetv/build.gradle
+@@ -23,6 +23,7 @@ buildscript {
+ }
+ 
+ apply plugin: 'com.android.application'
++apply plugin: 'kotlin-android'
+ 
+ def keystorePropertiesFile = rootProject.file("keystore.properties")
+ def keystoreProperties = new Properties()
+@@ -157,8 +158,26 @@ android {
+     // more: https://proandroiddev.com/advanced-android-flavors-part-4-a-new-version-fc2ad80c01bb
+     flavorDimensions "default"
+ 
++    buildFeatures {
++        compose true
++    }
++    composeOptions {
++        kotlinCompilerExtensionVersion "1.4.3" // pasangan Kotlin 1.8.10
++    }
++    kotlinOptions {
++        jvmTarget = "1.8"
++    }
++
+     // NOTE: The main goal of prefixing a flavor is to group flavors' folders together
+     productFlavors {
++        // Awalan "st" wajib: penamaan APK membuang 2 huruf pertama
++        stflatdark {
++            applicationId "app.smarttube.flatdark"
++            versionNameSuffix "-flatdark"
++            minSdkVersion 21 // syarat Compose
++            targetSdkVersion project.properties.compileSdkVersion
++            resourceConfigurations += ["en", "in"]
++        }
+         stbeta {
+             applicationId "org.smarttube.beta"
+             targetSdkVersion project.properties.compileSdkVersion
+@@ -183,6 +202,14 @@ android {
+ dependencies {
+     implementation fileTree(include: ['*.jar'], dir: 'libs')
+ 
++    def composeBom = platform("androidx.compose:compose-bom:2023.03.00")
++    stflatdarkImplementation composeBom
++    stflatdarkImplementation "androidx.compose.ui:ui"
++    stflatdarkImplementation "androidx.compose.foundation:foundation"
++    stflatdarkImplementation "androidx.compose.material3:material3"
++    stflatdarkImplementation "androidx.activity:activity-compose:1.7.2"
++    stflatdarkImplementation "io.coil-kt:coil-compose:2.4.0"
++
+     implementation 'androidx.leanback:leanback:' + leanbackXVersion
+     implementation 'androidx.leanback:leanback-preference:' + leanbackXVersion
+     implementation 'androidx.recommendation:recommendation:' + leanbackXVersion
+diff --git a/smarttubetv/src/stflatdark/AndroidManifest.xml b/smarttubetv/src/stflatdark/AndroidManifest.xml
+new file mode 100644
+index 0000000..f6dbf38
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/AndroidManifest.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++    <application>
++        <activity
++            android:name="app.smarttube.flatdark.PreviewActivity"
++            android:exported="true"
++            android:label="FlatDark Preview"
++            android:screenOrientation="landscape">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
++            </intent-filter>
++        </activity>
++    </application>
++</manifest>
+diff --git a/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/PreviewActivity.kt b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/PreviewActivity.kt
+new file mode 100644
+index 0000000..e964df7
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/PreviewActivity.kt
+@@ -0,0 +1,30 @@
++package app.smarttube.flatdark
++
++import android.os.Bundle
++import android.widget.Toast
++import androidx.activity.ComponentActivity
++import androidx.activity.compose.setContent
++import app.smarttube.flatdark.ui.ClassicBrowseScreen
++import app.smarttube.flatdark.ui.ClassicDummyData
++import app.smarttube.flatdark.ui.SmartTubeClassicDarkTheme
++
++/** Pratinjau tampilan dengan data contoh, belum tersambung ke YouTube. */
++class PreviewActivity : ComponentActivity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        val show = { text: String -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
++        setContent {
++            SmartTubeClassicDarkTheme {
++                ClassicBrowseScreen(
++                    state = ClassicDummyData.sampleState(),
++                    onSelectSidebar = { show("Menu: $it") },
++                    onSearchClick = { show("Search") },
++                    onAccountClick = { show("Akun") },
++                    onVideoFocused = {},
++                    onVideoClick = { show("Video: $it") },
++                    onShowMoreClick = { show("Show more") }
++                )
++            }
++        }
++    }
++}
+diff --git a/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/adapter/FlatBrowseAdapter.kt b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/adapter/FlatBrowseAdapter.kt
+new file mode 100644
+index 0000000..db184ec
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/adapter/FlatBrowseAdapter.kt
+@@ -0,0 +1,90 @@
++package app.smarttube.flatdark.adapter
++
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.update
++
++/**
++ * Adapter pemisah antara Presenter upstream SmartTube (BrowsePresenter / ChannelPresenter)
++ * dengan UI Jetpack Compose Flat Dark.
++ *
++ * Menjamin deduplikasi ID video saat loadMore dipicu di feed.
++ */
++class FlatBrowseAdapter {
++
++    private val _uiState = MutableStateFlow(FlatBrowseUiState())
++    val uiState: StateFlow<FlatBrowseUiState> = _uiState.asStateFlow()
++
++    fun setSidebar(
++        primary: List<SidebarItemUiModel>,
++        library: List<SidebarItemUiModel>,
++        subscriptions: List<SidebarItemUiModel>
++    ) {
++        _uiState.update { state ->
++            state.copy(
++                primaryItems = primary,
++                libraryItems = library,
++                subscriptionItems = subscriptions
++            )
++        }
++    }
++
++    fun selectSidebar(id: String) {
++        _uiState.update { it.copy(activeSidebarId = id) }
++    }
++
++    fun replaceSections(newSections: List<BrowseSectionUiModel>) {
++        _uiState.update { state ->
++            state.copy(
++                sections = newSections.map { section ->
++                    section.copy(videos = section.videos.distinctBy { it.id })
++                },
++                isLoading = false
++            )
++        }
++    }
++
++    fun appendVideosToSection(sectionId: String, incoming: List<VideoCardUiModel>) {
++        _uiState.update { state ->
++            state.copy(
++                sections = state.sections.map { section ->
++                    if (section.id != sectionId) {
++                        section
++                    } else {
++                        val existingIds = section.videos.asSequence().map { it.id }.toHashSet()
++                        val uniqueNew = incoming.filter { existingIds.add(it.id) }
++                        section.copy(videos = section.videos + uniqueNew)
++                    }
++                }
++            )
++        }
++    }
++
++    fun dismissSection(sectionId: String) {
++        _uiState.update { state ->
++            state.copy(sections = state.sections.filterNot { it.id == sectionId })
++        }
++    }
++
++    /**
++     * Contoh titik sambung mapper dari objek Video bawaan SmartTube:
++     * Sesuaikan nama field (id, title, author, info, durationText, cardImageUrl)
++     * setelah menjalankan `rg` di local clone.
++     */
++    fun mapVideoGeneric(
++        id: String,
++        title: String?,
++        author: String?,
++        info: String?,
++        durationText: String?,
++        thumbnailUrl: String?
++    ): VideoCardUiModel = VideoCardUiModel(
++        id = id,
++        title = title?.takeIf { it.isNotBlank() } ?: "Untitled video",
++        channelName = author?.takeIf { it.isNotBlank() } ?: "Unknown channel",
++        metaText = info.orEmpty(),
++        durationText = durationText?.takeIf { it.isNotBlank() } ?: "--:--",
++        thumbnailUrl = thumbnailUrl.orEmpty()
++    )
++}
+diff --git a/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/adapter/FlatBrowseState.kt b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/adapter/FlatBrowseState.kt
+new file mode 100644
+index 0000000..f8ed712
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/adapter/FlatBrowseState.kt
+@@ -0,0 +1,35 @@
++package app.smarttube.flatdark.adapter
++
++data class VideoCardUiModel(
++    val id: String,
++    val title: String,
++    val channelName: String,
++    val metaText: String,
++    val durationText: String,
++    val thumbnailUrl: String
++)
++
++data class SidebarItemUiModel(
++    val id: String,
++    val label: String,
++    val badgeCount: Int? = null,
++    val avatarUrl: String? = null
++)
++
++data class BrowseSectionUiModel(
++    val id: String,
++    val title: String,
++    val subtitle: String? = null,
++    val videos: List<VideoCardUiModel>,
++    val canShowMore: Boolean = false
++)
++
++data class FlatBrowseUiState(
++    val activeSidebarId: String = "home",
++    val searchQuery: String = "",
++    val primaryItems: List<SidebarItemUiModel> = emptyList(),
++    val libraryItems: List<SidebarItemUiModel> = emptyList(),
++    val subscriptionItems: List<SidebarItemUiModel> = emptyList(),
++    val sections: List<BrowseSectionUiModel> = emptyList(),
++    val isLoading: Boolean = false
++)
+diff --git a/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicBrowseScreen.kt b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicBrowseScreen.kt
+new file mode 100644
+index 0000000..4fb8af9
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicBrowseScreen.kt
+@@ -0,0 +1,146 @@
++package app.smarttube.flatdark.ui
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.interaction.MutableInteractionSource
++import androidx.compose.foundation.interaction.collectIsFocusedAsState
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.lazy.grid.GridCells
++import androidx.compose.foundation.lazy.grid.GridItemSpan
++import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
++import androidx.compose.foundation.lazy.grid.items
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material3.Divider
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import app.smarttube.flatdark.adapter.FlatBrowseUiState
++
++@Composable
++fun ClassicBrowseScreen(
++    state: FlatBrowseUiState,
++    onSelectSidebar: (String) -> Unit,
++    onSearchClick: () -> Unit,
++    onAccountClick: () -> Unit,
++    onVideoFocused: (String) -> Unit,
++    onVideoClick: (String) -> Unit,
++    onShowMoreClick: (sectionId: String) -> Unit
++) {
++    var isSidebarVisible by remember { mutableStateOf(true) }
++
++    Column(
++        modifier = Modifier
++            .fillMaxSize()
++            .background(ClassicDarkTokens.BgCanvas)
++    ) {
++        ClassicTopBar(
++            query = state.searchQuery,
++            onMenuClick = { isSidebarVisible = !isSidebarVisible },
++            onSearchClick = onSearchClick,
++            onAccountClick = onAccountClick
++        )
++        Row(modifier = Modifier.fillMaxSize()) {
++            if (isSidebarVisible) {
++                ClassicSidebar(
++                    primaryItems = state.primaryItems,
++                    libraryItems = state.libraryItems,
++                    subscriptionItems = state.subscriptionItems,
++                    activeId = state.activeSidebarId,
++                    onSelect = onSelectSidebar
++                )
++            }
++            LazyVerticalGrid(
++                columns = GridCells.Fixed(4),
++                modifier = Modifier
++                    .weight(1f)
++                    .fillMaxHeight(),
++                horizontalArrangement = Arrangement.spacedBy(14.dp),
++                verticalArrangement = Arrangement.spacedBy(18.dp),
++                // Padding 10.dp mencegah border fokus luar (-4.dp) terpotong di tepi grid
++                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp)
++            ) {
++                state.sections.forEachIndexed { index, section ->
++                    if (index > 0) {
++                        item(span = { GridItemSpan(4) }) {
++                            Divider(
++                                color = ClassicDarkTokens.BorderSubtle,
++                                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
++                            )
++                        }
++                    }
++
++                    item(span = { GridItemSpan(4) }) {
++                        Row(verticalAlignment = Alignment.CenterVertically) {
++                            Text(
++                                text = section.title,
++                                color = ClassicDarkTokens.TextPrimary,
++                                fontSize = 15.sp,
++                                fontWeight = FontWeight.SemiBold
++                            )
++                            if (!section.subtitle.isNullOrBlank()) {
++                                Spacer(modifier = Modifier.width(8.dp))
++                                Text(
++                                    text = section.subtitle,
++                                    color = ClassicDarkTokens.TextSecondary,
++                                    fontSize = 12.sp
++                                )
++                            }
++                        }
++                    }
++
++                    items(items = section.videos, key = { "${section.id}_${it.id}" }) { video ->
++                        FlatDpadVideoCard(
++                            item = video,
++                            onFocused = onVideoFocused,
++                            onClick = { onVideoClick(video.id) }
++                        )
++                    }
++
++                    if (section.canShowMore) {
++                        item(span = { GridItemSpan(4) }) {
++                            ShowMoreButton(onClick = { onShowMoreClick(section.id) })
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun ShowMoreButton(onClick: () -> Unit) {
++    val interactionSource = remember { MutableInteractionSource() }
++    val isFocused by interactionSource.collectIsFocusedAsState()
++
++    Box(
++        modifier = Modifier
++            .background(
++                color = if (isFocused) ClassicDarkTokens.BgItemFocused else Color.Transparent,
++                shape = RoundedCornerShape(2.dp)
++            )
++            .clickable(
++                interactionSource = interactionSource,
++                indication = null,
++                role = Role.Button,
++                onClick = onClick
++            )
++            .padding(horizontal = 8.dp, vertical = 4.dp)
++    ) {
++        Text(
++            text = "SHOW MORE",
++            color = if (isFocused) ClassicDarkTokens.TextPrimary else ClassicDarkTokens.TextSecondary,
++            fontSize = 11.sp,
++            fontWeight = FontWeight.SemiBold
++        )
++    }
++}
+diff --git a/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicComponents.kt b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicComponents.kt
+new file mode 100644
+index 0000000..41528ee
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicComponents.kt
+@@ -0,0 +1,391 @@
++package app.smarttube.flatdark.ui
++
++import android.graphics.Bitmap
++import androidx.compose.animation.core.FastOutSlowInEasing
++import androidx.compose.animation.core.animateFloatAsState
++import androidx.compose.animation.core.tween
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.interaction.MutableInteractionSource
++import androidx.compose.foundation.interaction.collectIsFocusedAsState
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material3.Divider
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.remember
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.draw.drawBehind
++import androidx.compose.ui.geometry.CornerRadius
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.geometry.Size
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.drawscope.Stroke
++import androidx.compose.ui.graphics.graphicsLayer
++import androidx.compose.ui.layout.ContentScale
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.Dp
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import app.smarttube.flatdark.adapter.SidebarItemUiModel
++import app.smarttube.flatdark.adapter.VideoCardUiModel
++import coil.compose.AsyncImage
++import coil.request.ImageRequest
++
++@Composable
++fun ClassicThumbnailImage(
++    url: String,
++    contentDescription: String,
++    modifier: Modifier = Modifier
++) {
++    val context = LocalContext.current
++    val request = remember(url, context) {
++        ImageRequest.Builder(context)
++            .data(url)
++            .bitmapConfig(Bitmap.Config.RGB_565) // Hemat 50% RAM untuk TV low-end
++            .size(320, 180)                       // Downsampling sesuai slot 16:9
++            .crossfade(false)                     // Hindari blend frame ekstra
++            .build()
++    }
++    AsyncImage(
++        model = request,
++        contentDescription = contentDescription,
++        contentScale = ContentScale.Crop,
++        modifier = modifier.fillMaxSize()
++    )
++}
++
++@Composable
++fun FlatDpadVideoCard(
++    item: VideoCardUiModel,
++    cornerRadius: Dp = 2.dp,
++    onFocused: (String) -> Unit,
++    onClick: () -> Unit,
++    modifier: Modifier = Modifier
++) {
++    val interactionSource = remember { MutableInteractionSource() }
++    val isFocused by interactionSource.collectIsFocusedAsState()
++
++    val scale by animateFloatAsState(
++        targetValue = if (isFocused) 1.03f else 1f,
++        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
++        label = "classic_card_scale"
++    )
++
++    LaunchedEffect(isFocused, item.id) {
++        if (isFocused) onFocused(item.id)
++    }
++
++    Column(
++        modifier = modifier
++            .graphicsLayer {
++                scaleX = scale
++                scaleY = scale
++                clip = false
++            }
++            .drawBehind {
++                if (isFocused) {
++                    val strokePx = 2.dp.toPx()
++                    val gapPx = 2.dp.toPx()
++                    val offset = -(strokePx + gapPx)
++                    drawRoundRect(
++                        color = ClassicDarkTokens.BorderFocus,
++                        topLeft = Offset(offset, offset),
++                        size = Size(size.width - offset * 2f, size.height - offset * 2f),
++                        cornerRadius = CornerRadius(cornerRadius.toPx() + gapPx, cornerRadius.toPx() + gapPx),
++                        style = Stroke(width = strokePx)
++                    )
++                }
++            }
++            .clickable(
++                interactionSource = interactionSource,
++                indication = null,
++                role = Role.Button,
++                onClick = onClick
++            )
++    ) {
++        Box(
++            modifier = Modifier
++                .fillMaxWidth()
++                .aspectRatio(16f / 9f)
++                .clip(RoundedCornerShape(cornerRadius))
++                .background(ClassicDarkTokens.BgSurfaceCard)
++        ) {
++            ClassicThumbnailImage(
++                url = item.thumbnailUrl,
++                contentDescription = item.title
++            )
++            Box(
++                modifier = Modifier
++                    .align(Alignment.BottomEnd)
++                    .padding(4.dp)
++                    .background(ClassicDarkTokens.BadgeBg, RoundedCornerShape(2.dp))
++                    .padding(horizontal = 4.dp, vertical = 1.dp)
++            ) {
++                Text(
++                    text = item.durationText,
++                    color = ClassicDarkTokens.TextPrimary,
++                    fontSize = 11.sp,
++                    fontWeight = FontWeight.SemiBold
++                )
++            }
++        }
++        Spacer(modifier = Modifier.height(6.dp))
++        Text(
++            text = item.title,
++            color = ClassicDarkTokens.TextPrimary,
++            fontSize = 13.sp,
++            fontWeight = FontWeight.SemiBold,
++            maxLines = 2,
++            overflow = TextOverflow.Ellipsis
++        )
++        Text(
++            text = item.channelName,
++            color = ClassicDarkTokens.TextSecondary,
++            fontSize = 11.sp,
++            maxLines = 1,
++            overflow = TextOverflow.Ellipsis
++        )
++        Text(
++            text = item.metaText,
++            color = ClassicDarkTokens.TextSecondary,
++            fontSize = 11.sp,
++            maxLines = 1,
++            overflow = TextOverflow.Ellipsis
++        )
++    }
++}
++
++@Composable
++fun ClassicTopBar(
++    query: String,
++    onMenuClick: () -> Unit,
++    onSearchClick: () -> Unit,
++    onAccountClick: () -> Unit,
++    modifier: Modifier = Modifier
++) {
++    val menuInteraction = remember { MutableInteractionSource() }
++    val menuFocused by menuInteraction.collectIsFocusedAsState()
++
++    val searchInteraction = remember { MutableInteractionSource() }
++    val searchFocused by searchInteraction.collectIsFocusedAsState()
++
++    val accountInteraction = remember { MutableInteractionSource() }
++    val accountFocused by accountInteraction.collectIsFocusedAsState()
++
++    Row(
++        modifier = modifier
++            .fillMaxWidth()
++            .height(52.dp)
++            .background(ClassicDarkTokens.BgTopBar)
++            .padding(horizontal = 16.dp),
++        verticalAlignment = Alignment.CenterVertically
++    ) {
++        // Tombol Hamburger / Toggle Sidebar
++        Box(
++            modifier = Modifier
++                .size(34.dp)
++                .clip(RoundedCornerShape(2.dp))
++                .background(if (menuFocused) ClassicDarkTokens.BgItemFocused else Color.Transparent)
++                .border(
++                    width = if (menuFocused) 1.5.dp else 0.dp,
++                    color = if (menuFocused) ClassicDarkTokens.BorderFocus else Color.Transparent,
++                    shape = RoundedCornerShape(2.dp)
++                )
++                .clickable(
++                    interactionSource = menuInteraction,
++                    indication = null,
++                    role = Role.Button,
++                    onClick = onMenuClick
++                ),
++            contentAlignment = Alignment.Center
++        ) {
++            Text(text = "≡", color = ClassicDarkTokens.TextPrimary, fontSize = 18.sp)
++        }
++
++        Spacer(modifier = Modifier.width(12.dp))
++        Text(
++            text = "SmartTube",
++            color = ClassicDarkTokens.TextPrimary,
++            fontSize = 16.sp,
++            fontWeight = FontWeight.Bold
++        )
++        Spacer(modifier = Modifier.width(28.dp))
++
++        // Search Bar Classic 2017 (Focusable untuk D-Pad)
++        Row(
++            modifier = Modifier
++                .weight(1f)
++                .height(32.dp)
++                .background(ClassicDarkTokens.BgSearchInput, RoundedCornerShape(2.dp))
++                .border(
++                    width = if (searchFocused) 1.5.dp else 1.dp,
++                    color = if (searchFocused) ClassicDarkTokens.BorderFocus else ClassicDarkTokens.BorderSubtle,
++                    shape = RoundedCornerShape(2.dp)
++                )
++                .clickable(
++                    interactionSource = searchInteraction,
++                    indication = null,
++                    role = Role.Button,
++                    onClick = onSearchClick
++                ),
++            verticalAlignment = Alignment.CenterVertically
++        ) {
++            Text(
++                text = if (query.isEmpty()) "Search" else query,
++                color = ClassicDarkTokens.TextSecondary,
++                fontSize = 13.sp,
++                modifier = Modifier
++                    .weight(1f)
++                    .padding(horizontal = 12.dp)
++            )
++            Box(
++                modifier = Modifier
++                    .width(48.dp)
++                    .fillMaxHeight()
++                    .background(ClassicDarkTokens.BgSearchButton),
++                contentAlignment = Alignment.Center
++            ) {
++                Text(text = "⌕", color = ClassicDarkTokens.TextPrimary, fontSize = 15.sp)
++            }
++        }
++
++        Spacer(modifier = Modifier.width(24.dp))
++
++        // Avatar / Akun (Focusable untuk D-Pad)
++        Box(
++            modifier = Modifier
++                .size(30.dp)
++                .clip(CircleShape)
++                .background(ClassicDarkTokens.BorderSubtle)
++                .border(
++                    width = if (accountFocused) 2.dp else 0.dp,
++                    color = if (accountFocused) ClassicDarkTokens.BorderFocus else Color.Transparent,
++                    shape = CircleShape
++                )
++                .clickable(
++                    interactionSource = accountInteraction,
++                    indication = null,
++                    role = Role.Button,
++                    onClick = onAccountClick
++                )
++        )
++    }
++}
++
++@Composable
++fun ClassicSidebar(
++    primaryItems: List<SidebarItemUiModel>,
++    libraryItems: List<SidebarItemUiModel>,
++    subscriptionItems: List<SidebarItemUiModel>,
++    activeId: String,
++    onSelect: (String) -> Unit,
++    modifier: Modifier = Modifier
++) {
++    LazyColumn(
++        modifier = modifier
++            .width(210.dp)
++            .fillMaxHeight()
++            .background(ClassicDarkTokens.BgSidebar)
++            .padding(vertical = 8.dp)
++    ) {
++        items(primaryItems.size) { idx ->
++            SidebarRow(primaryItems[idx], primaryItems[idx].id == activeId, onSelect)
++        }
++        item {
++            Divider(
++                color = ClassicDarkTokens.BorderSubtle,
++                modifier = Modifier.padding(vertical = 8.dp, horizontal = 12.dp)
++            )
++            SectionLabel("LIBRARY")
++        }
++        items(libraryItems.size) { idx ->
++            SidebarRow(libraryItems[idx], libraryItems[idx].id == activeId, onSelect)
++        }
++        item {
++            Divider(
++                color = ClassicDarkTokens.BorderSubtle,
++                modifier = Modifier.padding(vertical = 8.dp, horizontal = 12.dp)
++            )
++            SectionLabel("SUBSCRIPTIONS")
++        }
++        items(subscriptionItems.size) { idx ->
++            SidebarRow(subscriptionItems[idx], subscriptionItems[idx].id == activeId, onSelect, showAvatar = true)
++        }
++    }
++}
++
++@Composable
++private fun SectionLabel(text: String) {
++    Text(
++        text = text,
++        color = ClassicDarkTokens.TextSecondary,
++        fontSize = 11.sp,
++        fontWeight = FontWeight.SemiBold,
++        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
++    )
++}
++
++@Composable
++private fun SidebarRow(
++    item: SidebarItemUiModel,
++    isActive: Boolean,
++    onSelect: (String) -> Unit,
++    showAvatar: Boolean = false
++) {
++    val interactionSource = remember { MutableInteractionSource() }
++    val isFocused by interactionSource.collectIsFocusedAsState()
++    val bg = when {
++        isFocused -> ClassicDarkTokens.BgItemFocused
++        isActive -> ClassicDarkTokens.BgSurfaceCard
++        else -> Color.Transparent
++    }
++
++    Row(
++        modifier = Modifier
++            .fillMaxWidth()
++            .background(bg)
++            .clickable(
++                interactionSource = interactionSource,
++                indication = null,
++                role = Role.Button
++            ) { onSelect(item.id) }
++            .padding(horizontal = 16.dp, vertical = 9.dp),
++        verticalAlignment = Alignment.CenterVertically
++    ) {
++        if (showAvatar) {
++            Box(
++                modifier = Modifier
++                    .size(22.dp)
++                    .clip(CircleShape)
++                    .background(ClassicDarkTokens.BorderSubtle)
++            )
++            Spacer(modifier = Modifier.width(12.dp))
++        }
++        Text(
++            text = item.label,
++            color = ClassicDarkTokens.TextPrimary,
++            fontSize = 13.sp,
++            maxLines = 1,
++            overflow = TextOverflow.Ellipsis,
++            modifier = Modifier.weight(1f)
++        )
++        if (item.badgeCount != null && item.badgeCount > 0) {
++            Text(
++                text = item.badgeCount.toString(),
++                color = ClassicDarkTokens.TextSecondary,
++                fontSize = 11.sp
++            )
++        }
++    }
++}
+diff --git a/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicDarkTokens.kt b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicDarkTokens.kt
+new file mode 100644
+index 0000000..84e114f
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicDarkTokens.kt
+@@ -0,0 +1,42 @@
++package app.smarttube.flatdark.ui
++
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.darkColorScheme
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.graphics.Brush
++import androidx.compose.ui.graphics.Color
++
++object ClassicDarkTokens {
++    val BgCanvas = Color(0xFF0F0F0F)
++    val BgSidebar = Color(0xFF1C1C1C)
++    val BgTopBar = Color(0xFF232323)
++    val BgSearchInput = Color(0xFF121212)
++    val BgSearchButton = Color(0xFF323232)
++    val BgSurfaceCard = Color(0xFF181818)
++    val BgItemFocused = Color(0xFF2E2E2E)
++
++    val BorderSubtle = Color(0xFF303030)
++    val BorderFocus = Color(0xFFFFFFFF)
++
++    val TextPrimary = Color(0xFFF1F1F1)
++    val TextSecondary = Color(0xFFAAAAAA)
++    val BadgeBg = Color(0xD9000000)
++    val AccentPrimary = Color(0xFFFF3B30)
++
++    val ScrimOsdTop = Brush.verticalGradient(listOf(Color(0xB80F0F0F), Color.Transparent))
++    val ScrimOsdBottom = Brush.verticalGradient(listOf(Color.Transparent, Color(0xD90F0F0F)))
++}
++
++@Composable
++fun SmartTubeClassicDarkTheme(content: @Composable () -> Unit) {
++    MaterialTheme(
++        colorScheme = darkColorScheme(
++            primary = ClassicDarkTokens.AccentPrimary,
++            background = ClassicDarkTokens.BgCanvas,
++            surface = ClassicDarkTokens.BgSidebar,
++            onBackground = ClassicDarkTokens.TextPrimary,
++            onSurface = ClassicDarkTokens.TextPrimary
++        ),
++        content = content
++    )
++}
+diff --git a/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicDummyData.kt b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicDummyData.kt
+new file mode 100644
+index 0000000..01c4567
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/java/app/smarttube/flatdark/ui/ClassicDummyData.kt
+@@ -0,0 +1,45 @@
++package app.smarttube.flatdark.ui
++
++import app.smarttube.flatdark.adapter.BrowseSectionUiModel
++import app.smarttube.flatdark.adapter.FlatBrowseUiState
++import app.smarttube.flatdark.adapter.SidebarItemUiModel
++import app.smarttube.flatdark.adapter.VideoCardUiModel
++
++object ClassicDummyData {
++    fun sampleState(): FlatBrowseUiState = FlatBrowseUiState(
++        activeSidebarId = "home",
++        primaryItems = listOf(
++            SidebarItemUiModel("home", "Home"),
++            SidebarItemUiModel("trending", "Trending"),
++            SidebarItemUiModel("subscriptions", "Subscriptions", badgeCount = 2)
++        ),
++        libraryItems = listOf(
++            SidebarItemUiModel("history", "History"),
++            SidebarItemUiModel("watch_later", "Watch Later"),
++            SidebarItemUiModel("favorites", "Favorites"),
++            SidebarItemUiModel("liked", "Liked videos")
++        ),
++        subscriptionItems = listOf(
++            SidebarItemUiModel("sub_1", "Tech Craft"),
++            SidebarItemUiModel("sub_2", "Audio Lab", badgeCount = 5),
++            SidebarItemUiModel("sub_3", "Linux Weekly", badgeCount = 1)
++        ),
++        sections = listOf(
++            BrowseSectionUiModel(
++                id = "recommended",
++                title = "Recommended",
++                canShowMore = true,
++                videos = List(8) { idx ->
++                    VideoCardUiModel(
++                        id = "rec_$idx",
++                        title = "Classic Flat Dark TV UI Optimization #$idx",
++                        channelName = "Android TV Dev",
++                        metaText = "${120 + idx * 14}K views • 2 days ago",
++                        durationText = "${10 + idx}:24",
++                        thumbnailUrl = "https://picsum.photos/seed/flatdark$idx/320/180"
++                    )
++                }
++            )
++        )
++    )
++}
+diff --git a/smarttubetv/src/stflatdark/res/mipmap-nodpi-v30/app_icon.png b/smarttubetv/src/stflatdark/res/mipmap-nodpi-v30/app_icon.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3577a6893e2a65a1c154d4cc82a1ee183c91b3a
+GIT binary patch
+literal 6080
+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
+b9w^Y#q!L?JSp5Z*<N>3b=6dBfTx0(W4n_^l
+
+literal 0
+HcmV?d00001
+
+diff --git a/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_banner.png b/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_banner.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6a0347704ae159198b79ad501054c3c4fd4c7e4
+GIT binary patch
+literal 7871
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_icon.png b/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_icon.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..29a203a60d02ccfebd408270ed6ba84f0e035c9f
+GIT binary patch
+literal 10039
+zcmch7Wl)??@Fo(1%Mvs|U>6GzT!LG0g1dV{aCc{Mf(1zk?(S}j<c9?(xVtUxelJ&b
+zRabSN?#utf)>h5iGt<-4PxsR^6QQgqjg9dZ0|5a6TUJIw6#)TJ^yP>48fY1g%P#@`
+zNL?hgUDWKqxVW1*Ss;j++nZWY$=aHHwNSM%G52&Fun<H*pqrDG5L5S<ho_^a>02~E
+z`|qUfaW1&m?$JQwl*O^L-|Q1^Lj2oEI+alfnyKU@{$UPEHWNH^#iK##4B3z{Ca}0)
+z6@%+!&;ng#mO2D{x6_<guG8ntIesz!nOkCj9q%~1-Tm_FxEHkdG#qZQ#S@p|%Q>f}
+zf+`0<@x&4F#nDh?(7*&#;QyfpBpN6lMjW2_dr@(;Yy@;L^#3%-q4b3i8}=&&;)$by
+z^U}sJY($`V6GreZqLk!OdU|LaB3dV$!Z#~t*`%}h+w4!7L7{I#zZwVG_PM2kpmE^v
+zhddk81`13)O)aG-$8V`iyDp-Os0HoiML7*9(pSh2EivA`G2O__w)31626IleEv)*B
+z%J-8xJ^K}StfFS`Wza}%u(D~u4I@!7ZU3W%?EauSlFQGs7>HK%>aXGQp;OttY-1Lw
+z`=J=0`VN2VHhwIKekj2*uvSc+Q%O%)@pR=*$xzYbcDAqF5fz#YhvISc^M<7Je`ac+
+z%edLpBI9{J+o~9w-22@CTI&$T{eoTE2-7i$2oHZ~gN(KMeVTMb8gkX)J8FvTlr5ZA
+z&)~@|uqtR%4NZ)GKm&hzhaQ<VOy7V#U_P^9n||$w7s2A!R=&|y2jeoYL(kCB`%Wg!
+zJ&%opJcEY#R;XV|p6p)<ceKgQ^o-B(^mxy)Nayi_0L>rb#$sV{851g7nsk~R{_ASO
+zz~DlUrLgjtJ}sYjQU0m%L`*Q|7>QF;Eg69hj)0`o8zRInf0gXMwD*vl?v9vcz^Xd7
+z;Xf^`L6Na|s-2KTMBRLon~{=IVTClFj(1q?sRVvQG7;5$zy2_Z2Z=cvmDAsH^HZ3;
+zBmH={_s#Ek8PfOVngyI^8P`$5hV=m>MC9hQ<$Fp8aZCrecB_v5&}Qu$Y0B`YhYqtH
+zIM*3&ZrVuvL=hBEHCp{G|8(ygGDZE4?V_pEKQ&nBC0XPBXxJKNCP^m$9vv5V>FK@n
+z1yC47#AQHl>TRPP_?Z?{HH9iUZyK>?7^2J2##(GIPQqf!vB>AYsro_V)|Eo?U*Tfk
+zTu06|oDVDCY}H*ipeZZaZ$AkiUu4EwHpvMNDLjJ2<xuA2eOx40Pc%+%Qsi^0uUlwm
+zmxR*Dw_Tz=Ef<Smk!j5w1IvcuGU#Arem+BoFAA<-9!1Ip?rLFrTF$qMEMIN^<p6t_
+zFa58Et!v{gEOy3OW<Da->Yi-RMbX1zy{XZfLdrL2oD!TTak|T&iXRaZoLoL%zQpzM
+zt*}95i|f$Iec^4JcSy(s?=oQalK$;>udtrUZ@*3(#p6?4b*8q+G?Mz<b;#kL(HMf&
+zwPj9PUF(UXqTS1c=Qfs?%;)9N7~Yt3uCNv6?k5AzFtO1<QTT)g-hyJ?^|tE2X;7D?
+zg2r(~z1jdGL7x726B|D`&*lZ67R;grolrcf|2taHM)mRl@TLBLAdHVHg2Z9jUt^t&
+zu2;cpng4M?u5yC$*>aDC?^Jq5)z_tkMX@16iI|-pfIUhKURt^gg43Jz3Bh-}8dGB>
+zCC2}zqt27YeEd51g1+pEN7Kc9?vDA-SQ=9GNlcr9qUujE1;NgLboMFu8W1k>G4geK
+z8xjKQYy{ar8CD_`iNr$8aXxy5Q0GBIhr?=m@>a!Ab|2o0R9#CJt>+*qu#y0N=+rz$
+zX+G)p-K9*$J^p|O)6^HcSt>hgm2UO%+{EHZSuj3E9G0mYQ*N6jfvzjz;$%UO_mHCl
+zr4JhUhMQu3g+O@XukErRLmiZ8GF*7(*1{Kt|6FB!?$Aw-nZ<ohrP*dGR3_9p5_9sg
+z&{1SwOZc4fQt|ZNoSr=051eFp;HR}JzOCDtIXIZwUbMEq`I43m>H0H48_wcEIDX4Y
+zT@6=D;;}Y7hS8V;!MTQTPLtkz<0mgDkaINTn(P_Z%k?r2_JM(a#!qcZ^EOjN6kh%j
+z&&#F)KZgQC?EIDl1gQUjsgj8oVbfRIbfbDR%CA*_Nk{{EbX5|OvpvOKmUb912yeRx
+z+BcbA%uui7VzB=CChp0MPGhuer>QdA<Y=R)X|tv~$*2MIdI`6__E_wY0v6`{09Ci=
+zFnQG<8*o8g4W)<@J@-&?y&MJcUJFRxE4CR4h}G*fJnbg@!y^Y2pYR?egPJY!{#*3m
+z)K@Dce7r{&x##*pDUO)n*Uw4<wT3;acrP3qN550MIHo@x!2e_DuOLxt=hqB<el2@^
+z=1l2CvcD~;jeqt7x-E<)K)xPF(v22(k#W^hNC9n`bN^IY#u#x;^EF;#TL^XdV1xKG
+z31R}drLL9FO5Q+GyP4ZSzY@Nm56e)&aB*`FklV}!)*W}bxr^E_-N(p6lZF;*<`+PB
+z2S!=mZ4WWPPC0G0^Vo1k>|6VlN0KDs#}{S<G=Jfy!lVU~WWwPCF;=&Kug;0z<BI%&
+zZ$zRn*ENWn^CgpQ%J`Z&z&SukDbG!t%etE(o-!ZwFouV-SpgSsR$a-97}OC_L6Mio
+zn3ULE3sXN;7q3~X3@V!U%%F}9yuPW#O%JeGo77fsOD>9((r~qOY%ja{fJtl_C|Z&?
+zrA5<X+`$N~qK>5{pkfH#RdR0Dut@0=*K~-1J!dc)r|P$>YIrvY2pG%W(yl|^Diq9M
+zg4}srz+#2?Kg;gFMw6iLjJ#P*tNEy}b`@l(HFMyN`LyPjM@;dOcy(gX!ZbGN3tO?d
+zoZjm0j>Z;==Q}Ca*!~)G`6R2z;+01vqKZlVP3PSkkZEb$>^wIl-yl3(Uq&{sPHMxU
+z30DZKL+xv)Z)f0wkP-Z_@n3=CE+zoRk=@Zf=rjEMHSfB$<V<=a^~G#%RSSQ1l%*mO
+z-6Nxg?38b9XjQ)q$HQzU$ZsFrBZe10Ddh=mM5xfFS?Fffx41?N{y-(vsTk*UW%L1K
+zrsF<p_uDFC+n?nd)KtZ1x|XBgx%=q*goNuWb{S8{gI8j6JnvOEccWOdZign-$JHV}
+zSLap^D`^DKK|xe=F?q#ubGYgz0b`$Vb2dT`jOpKuF)^VY`S#O(3_;tvqoJ62ep@Yh
+z+`SJE_%ipwU+KMQ0`er(a0OvhMH;vNsP*W9ncu!ywjAX{W7jQrA*6ekiM9B)W8YKf
+zDuWG$ZlMsy9{+TNX?7Fdb}Zm=yu@%jP{Q<y?Md;9q;!i7$VZ3?Y1(v)VG5)7cGUj<
+zL=+z%l}dJ!xUT{3g`wm}#O050B#7%PTVW6!^W4ENR2M>9`0@!fsa{-Zwv&F|vJgX7
+z8QkpoCJF~|IRX}^`Cn!`=$_@#<i3}L5=I_|lF5LJ=VhrG??4UCT41Zb*LnODyzrOC
+zG4|fr(S;84>cE@U<C;|jV1u%EU=43scSxpxHX2A}c<T-`np{Y~7gaq$N<@ZkQSG+D
+zS%}n7P<dC9f&RR&c3s3PN0inkH&dr%{Hisl4ygg(31Jo0G3HXD%}FTLEJ@HMzxWIc
+zKwxP{yxKo1YGHl8t$wNskUUi^P*!T@@4{bi-2?~u8i9_I>mr0m+trPl4Ug5=DZm8p
+zCyZ{TS$Go*>ol&l!bJ$E01Z`0l!Md5OHGSBZxOk<!bM(B8UsdzfQ-3HdXKkgk>9a%
+za3ceQ0ieJ@?A<6a_Yr23iVbDA(YB&6dYSeFiC{c)Y9b+X>Gr|lsH0GKDDA~^Z3tk9
+zsB_O<+u?-sQ1yd80Q^W)zF=y5q%=Q*Xm+zei6F`kFBbAY;K$Eo{kw8hQnL0OOIk&3
+z;@1GohY~Xxv3a&t^{ERO!T-wB;d5G^*H3hyM;C;tv7e{&&)3^%q*CR_DC_Kj95gtH
+z4$x2^*$QIto$9Lhz;mhm{)Afj_D5#1ue1KkLd6QZ#!=4C4F_mX(lJ#|+oMcSTi=TT
+zYem9FTC$@__KCg;qulgeNz!^E4?KtcPN0&v009dze@p%y@^F)hYJRPuWe^-G@BdRS
+z?1!x1@{5w&qLsw)o}=JqtN#Mvu(Pwwth-br`*>!6<};9EA!~XIv>c@h87r-c9FYH8
+z@)aS^mF_t*ZGF)PEEy<F2~iS?xDl|&o^@`*6(GO#_aa~Zp%_YmQ*4U$;!y~Gi2QJK
+ze2R|-nYs(^SwX|SYekQTHZQS0+T?q&WgG<!pv9+mC|>R1Fc?}_tG~$V=$61G7nk7G
+ztB0MmLYBYbalme1IWoefXO?O~dN(5hA}P_YEp}ucDc=R&kM&H|q~0=)$pIj6>y&#9
+zmq0qydL+<vp3D-=w|*{`3#xBiM%-a}qoHe4n}d~&Frb{@J+PITdkCu_|5xo@<D9oP
+zPOp4v1e0mRb#sDKk)}Q0(`#y^b%gZ^{hFMKNXYsdvN@q-943D9S;R>>bEbYp{YLTb
+zH2}njt;{Yv+Yq`L*6CaS)J@{B0uwWiISBy49FeR(sHu~P*NCV%N6z;T4wNozKJ;m5
+z!-ry~TNv5|U_g&m9T_#+TGM9_?3NW)NbMu)BkgWdQc18xgtAmVlUBE#wMJzW1aMnY
+z4|I%i3F5YrSDP99wlapH1lc=P)T;td2LahHBw$J>hcCVOQUR!u20CY@wTi#mbUmp5
+z&I<1jmE*5jE!hdDUgNtX0Z5S?v?f<V5(<T9A^eh$>!95|r{>*ZsWZIF^wd-Gkaj%c
+zC#`Q>iD+3F4RoH^RF7q6QvN~l=n0g7k8)v5jCh{g40UOooP@sE>>0VSl0A#Ctn~@X
+z2qVXmZf?L~NO^HF(0iYoNrt~>2A)j%likg1T<4yhF)2THK6f`S993!Ch63qTG=Jl~
+zn5)Tl8h6a^koCN!W-(?xl^+`$_n8#nE?*Ee0iQ-p&YH}Z+Yfv9GkE(~A-KcR1W}?e
+zspx6yvZ&+f<9>ZHQW=~UKny9##;zRyDJ^C0ZCmY_=U;nurBmgN=jm@nZy2i0;M%iY
+zR51FN@h-AvO84(vmmQf>M|c7LREgy)*EZTw(jR2K@~Dc*33?IgVatlLWINqct<!fA
+zo@arn6Kar5q;Oer0R#i#8XTq)1bAyO9=4aD)wImb0R0%(#_!#>Juhtqg-_QT6~&TE
+z>DQgyhsFgxFLEYg*t%3%g9q-9PdGNhm*%gY9iHO|1*b|%l)d}l|FZUEv<-WX!vTw|
+zPMXfin%XUgUs+cWfz}wpJJ{?k4dr^+{w?~^N6+)mI%;OTEVc}7XfMc6CGgLL(wNi0
+z^_bH*ij2?0sF**+hyi`E35Qh{7qJ-x5L5>NnXVCaoH$eZe28?nX>F!TSMT*Dx5v|=
+z$E%TNJ29-87laF7T3Owt>W6ZAT-$K@9uPpE?{2a>po8-MXockOdH^;AfK$B1m#z5-
+zv(Dg@x=!DrLM|Tlzb-@85`VXPx#3?JZvb!_i0(R-Hvb2Z(%jpH74aR4#;zC~AM<T~
+z<F`JXie`*2@t*3NqhL&ho}KvluR`jlHB{uMI>Hs$tKR<j4{4%^_^Q0$suPXQ`BtP(
+z0=-eM_TGl|h@9Irpr{5w36w?OtD4f_?>1efSpIhXrTc7_bu!8utU`q%BNMphP&7xg
+z1``b3K2Ae9|I7M%yU)l7_ZXJW_Wm#iP=AvN8uYeKE*>8UFT*?O5u0C;)k0U8h)vzS
+zwPjP0Xz~z*NQy+ArWm=595PCHe%J%-C)8}cqT~(Ws!#$V2*;21KihY%mbXtKG8KkN
+zD~|%{4hjOw^#TBWj_XcZo#(cE?7BV|4jE~GMzp$B0w}HO82;xEhGj%%gVuOWeHm73
+zt|LI?L1(c1clSr>S;6+Un?x9?w_l~|$LC-MQE`m<fVZn`W1c(qCSm8CNeY_PZqcO3
+zGzxwlK!t^JB-)5NFq#ZLTgSYOLh6e#!}tu$@ByYz5&!k<=j&LKuId0l?mv8#miU_;
+zQ|;d$x1<AHFRg?*UZ#vh8?&*MG}ZC@623b%WrguBR}@eif`-UF8}SOiRCDvI`x63J
+z3`!m#`wrC#f-*AN(&IFYj}uw|v_O!NG&@4O`!BRMQoCLzk?2T;x8#a6AinHN)Was#
+zb{o8;^*!VN9@UgRD~&QOMMyH298CexQR40mC`(1}cc!naYc~%cVGLkxnXxn+jeaW1
+zpUlGnA3{3`egbW)puH0E7Sn#n>s!3l-tX(UYQ}($rZWDLEmmAu!R(AmNDrppdEb&e
+zssOVhNAQyWa0`Biw%Jv{lfa~f6dIh#1b707YC>Z)J8Xykx1Ft|(_!jAW6PJVm_6g1
+zO6>p$^q>-3^MkYY@Nn7dPeA+4Y&@IbWNZ+-m5bpOvH!8bY&D5@0E4KiW>F-gW0p6O
+z1Ur?tzpvk`5g`#Jo_dh?xohXZMG6wlmLvy|Pg=z*i$f^jjFG?a&Rp+0T=~<y6$eJ8
+ztG;lr%L|8YJDp#PA|}+x(dM$N>pPL|Q~D8fs3~foASR+=azW~POnBW_kdsmjG8%oQ
+zjQl`u-U9L_Dgk+AamD6T2ro38<RcFE$Ca2+5h0xCq1tQ>4F*ujZFPt;g=E40di_gv
+z(!4jVe!1;qoEkplt(XT>e0m3<OmjRl{EVDhx|`h%o_w&0v^E86dDoNSL!<#~BC7Dc
+z(#TQgi0%vf9P0L-CQmDPUf^g@Z=Wdwc8{|jC8Bx|6?X<@hHc3~5c~ef1}xMrDFEbs
+zY5<S-Uht2|9l|*AHn?R~gGRFgZ#o>2<s%m<H?~V<arju?Lz>!^_%Qaf5jub7tLF;`
+z#-&08z?OF4EEFxH@x+Rr`r{|7(wntd(DR9}gpnV5^^DOcr%Oid`0%%aWmabcJas<k
+zDl!Af_Z4LltF6SvZgTB4jIbx8JM^5&wpYUkTlRrSG!|i#w2+dg!XF$8E|eZs^P4}L
+z|0MWBuC~d-nSID2Mw5%@2%O>}3OIDhs&E$el@tOCU1pvIf_QDg>_0YG*3kP+H9Xz}
+z{i!{6yjMGm`8o2;lxlkbbBILKk;!V%%<FvPzPqLxTJcy=QjV0;wOEB1p(LVmaM3HG
+zlMspXo2S%JkGoS_&Q1U{U+i?nQW)Ot;}A`bvSZg;x@UVtU9eL=q`|U&%pzgFTs!6?
+z{6qw7iQ8Od_`m3CfnqDh+fEX8aoddC7}-Ok@KGDPpk}{xMox?RhR*$6nSn75jlmBo
+z*@+vt-+QHad!q?sDStKYkND;Tb<rY?aBv<TtG7R3R6jKIeoN~tes**7Exe#4y=;)r
+z4fxNpr+i)q;R6L8PB4QO5W^Tnj#>3WD;DfSwoUp_vl0Hj;X}~POJzj*P*`V_w`Hqk
+zfL>br$#nv#S(Cvf2{ktEWC9gs%kKA;m0~{Qt?(Nv0%IL&R8ghb{IXDgmnB#FZfDB1
+zIATCt2!iCY<;bs-{pRkRdbe%sV{w1%<r5l;_Q-7|c9Xt?Lb~R=GjAIfem_qQD`lS2
+zc07!#ArL4ID+oW6h55Get<S1qozZ1&;?3-ym{$NS+Nozxq7Qqf>j*9(`R-t!@N*nl
+zZ0>pQ0p3H;<Cu9iYQ?!2P_mb+WK}RWyDa;0>asSYZTDi+o=*e#&)Rx$#%p^v<Zh2S
+zqb8slI4wW0qLbKc{yOGzSB&<27?I;IpDn$U^KBcez9URir3(iaNcF-&U816r0k*X)
+zpZ>a!NWl+3MjZ*!5c!8EV~$APk5&duEerFWN5~Fz@^m_-WR-2vtFG@_S3<6)$s8!X
+zni!*w`5wZ9js#^Yv}0C-uZwpzlInAAUP$Orkgio)nl1I+K2!M9hDOuXPo(1r`YvbS
+zWGI@<h>cYvxe8Z=M=S4mwA;#BMcy1ZT|}bsBs6*0@Grp_GpO}Pomsx`WQK?X<gwsO
+zJeCuog>#SBpJfk<c$i4=Y`43_A7b@%^0Hl^cHv-yT=dtA3s&WV2tiUiun*9UFm@}h
+zv>)zTwX$ighuNBmlLz~g*Q2<a(ycO%T2xP6-r?=%4Uu<c1q#LQY)%CUC|{_kF-b9)
+z79T`Pr&TF+c0LO7+(*~YG^#8KQdvPT+ms>sPHl`uiPN4fR=!@KrCHKlm^$-A*F*nE
+zUS_D_GZj%VA$sX)_!sLa#x$!6o#0K~>Sxwzj5Y3JS26Y2`i1hVPk>=Uc{mc&>73*-
+zRop~rpnrgpNiDxY)!L`uC|RHE&o5nS2|FuBT`Rgs=40w(CN19|r8Ttc>orY^#2@#i
+ztp4L;kSAiL0yv8~m{Fw|v9IFLUh4pDLC(cW-eAx}P_@Rn`9=pw$%$E1Nn1B6aotel
+zY;=I*{C{6opaf@kjp>vI<EgsEXI2@ed~@9+GG@o3fhN9DROtCseu%q=+fXMoW~ZwX
+zoQV$3!#asPInH%(*^*Ds{`&ngVly>;abzIuwU4)y?e9z+aGtqr<Ml7%3IqRvuhlo+
+z9QT(7t=W4ev5;zwci)Etp>Y%c(dNLWs{a&(WcUA`@Kp^M!I@n2P;x#%wo3<YJQD3L
+zcJRfPpKYu<z;+9VGOSay=gXad9@m1CARkWSDtX|<+v_G|VHsUAS!i<nQp<6iX=#R8
+zbhrl8YPYd{V47@O`w5Vd>o;6UhLW~yMq#JW*$SlMpd}p$?qMDc%Q|cP{zj)%Tr3E&
+zs(z7tTWp`y)0uR@vvi`Wb;9mAPS4Y<SUSfnD%8#=j3rGB9MZRv?_Mj$RBQdjQ{DVW
+z^7_d7+x-GI*>69KLZYf<)7s5sQpCaGxJJPh(zM3H8BSNqN_Tp>I6T#|c%%Bb6=ZS0
+z6yNGKe5R$v8Hz_&>3|9>L^<+x!|B>|gHar3-d+m)6NShKm!EHGpahs4>E)nr$B)dm
+zN(PLZUkf3^d#&dDcMA~Fub~L7AEhUx){oP>c927bZBkbR{=?Iv?~3Sw#&t`+wsI1z
+z{WQbYT6`I=V`TT>82Zpc4YNbkT|yd4rk}v=lsCxUS&o%Rc?Z9y;F{mVVxy&l5<o)3
+zM@l3HTiN4ne%0Gevih|)Z}ryoUDREaxxAWX7NZrFmNG81K=C{aJW8s*N!a0UHB4|0
+zE!4WfJvq2b=1ss855=GQYrPw;?Y6!>%v@Wk-FUj+D86>PzAwuEo~xFJ$+w-B^7kC(
+zBC`bbhSPO&94>E3w|_Tqzw$|`yf_UE5%<@ZfJR(Mp@D+~$!F+4l3vPQKjfF6|ME^<
+zc&ASg(-xx+3#AUbX?T;J+)<lB+h%j?YJc|RglFPJ+-Q9qwQtQjJGJq)wRVBqGiX7B
+zV)U)RPl5!6i703sg+ye3l1i><M$#iF^FLDs>-7jig95@1SpMPKtwA>Ngi1Q<Lc_U*
+zwBJHniucjctMS^+6y~navQ|r=Y#&uHOenVagpz0YSl~UiKaV7o*Nr~KSt7x=9~xKr
+zK?K_%ne>SlUk{Q_y)|i<nr<K3ZI8LuKAy$}>zp=W&WLuI83cFQ+%mX-o1K4MWYN#8
+zMe`GIs|~IUBGYSEd>zaBl0i14=_>{SFm$tfgg|nr;SK1o)ksr&>*Gjz{Pq{aO!<Ic
+zJBQI~0%~5r@c-39y5Q$t$q3G_IhLfX&~<7kJRGex-TbS8z1cxDjzAB$W->xKxhmYR
+z?69B9E>xB?Q*_h=u^pXF&u>l~xHo-D*!ymddv;KXP+oR_#n5RtXJJ&iGyB0tB<?Mr
+zB0AVyn!3y87992fFMH3b7w*P_2nl-?zk#TWbH2~FS$Ih$5*degrt#m5+UATNf#o%A
+z$C0lUA59WN<>#(Fp|mSn5#a7C;TWxo9<(jzUY-WZ>-)_q{?`unciHPr=Cu4jX%N2n
+zQxaMgE8@Jbq>rAW(rv?cb5j9^OCs#6ugH@|;{6DPU5}vbbk2Qe-T<}HhEqz;z~<|o
+z_zm=Wa-|GUJ$qBQ(!M+?zW5z=du0MfZtQvIO+@G3&fKi4I~4&zbxwUc0%BudZ#BJ@
+z_6Y<JUgzxr)@4<JNJ^uT$}n89w7}J3iFuD`R-tM(O-rIQSRTH`0S>K&HJ{NC=Xuw8
+zjhBCP>S1z8P`f2R)F|EmIJ5F4$-oo$I+rkFIBmF&Ul;Ib`EI88O6ohJDSNeK<6JiN
+zjyzgeKzweXa|bT@xhq*^d)``4NayzV_Wa%}90~tue01;?&N8dJ^gz{Gr|@I|bxb|G
+z7d;h7Nz#|k;o?R;;#J(|$n@_B9ljmkD>IRN9>7&L5uu~Ph&<(u-ZD|Agy#L0ad<V<
+zPK#G}EurdUD}Jc+v%aiZEkxmcYF+xQymvl#=8$?%i4mXv_)Zh)h28yEJQc{({^&M%
+z3p?`MV0k?Q;@EtvX>CogYy~}fZ2=R5`$Z1gXO~kBi(!=%G7@3Nsow&QAIYet3TvjM
+zKt;Dqsz-ZaH+QU^%q47rmNc%*djt(jC_mX4F1y#O|CPuN|5jZqunRx`t(HK}^<TtC
+zJB&<UI*2-h4a3gWG@MoaFF|J0>d8S%rpbGTkDGyb4P{mJ^^t0Jrvomkc4x`5-m?xZ
+ze{RKM$nsA1!}7^#GGQI;m#_1%EV5`TQ|7ER?+yJ>n!aO|Ct7fBQGc`ioSs6NY~!-%
+zKELW;OP^*_`uwT}d8ccx86qMtQ@L-Q6!>Peth~iCp-+gtG?jaSR(7B;0mm`TPKE}S
+zcDdCXMJ%0j{6!*oLGEO8a;pfhsBDyNqVJk23`^C4qe(>wd%bzs1*ObS%JY_Z)s52j
+z4q29tQ*{S?m+FgXymruOhP$<&)Npm`h4XOu6LhV3>3toI5npS{&7jrWl-9EoLwUYP
+zmOaL#Rk3gpJe}A4t<~~G>G~UFsm^f>R9x*$8=9N9{2hK}*oOA=k<3=UB?Anz*VM{z
+zeJtwLlj5bgw3YoKjlf{NUhv&3OvV3;?PavVVudWs-m3L*ydeg)+O?(hyD_oDsBLQa
+zlMUP-4G%r(-`A{^A%XZqL~E_BgiOYv{i(Xa(y)(<T#IW($6RyQV&S?o;^y|u5R%!x
+zgQfeUYHCW}v10*@IohMo@gtAN<O=nB0%-)sYra2pOVU@@`1rQ8jvb;s{AL`Z-loTd
+z#>sfk^-K3RK(L}V#0OUgd+(kr*rV^t;0#mQH+`+#Q}=R+M7sM2h{D?M!#2$SDutZ7
+zhO(Qw$9m`JD@Q8$K{x5%(|EXqJfFlX_Icz*M%oFC`tO;pru*lmroQh)ihSB6Nbyv<
+z(#|sZVmo!~^i7Da1A6feebCI@Kl3^(tuFx%*FOm=s9`SWIxAWy&LStS^Fpbz@~k-K
+z<eS?0<tOGld}|U_O$lxvH_%wU@3HzC5zrND%Oskw-9Y17#wVZ4Ty=x;zK_oLg2gNR
+z30}=I17+-S_{{@U&qn>(Cauj&0>0%O4j8Jza}C2~n~oRb5XZ$NDLrFHOy$rur;)Rr
+z%xy+^N&Zvm9R5=c`X0TV<7TuIU+))6dA;1uST&&@+PK%mjR;#@Z81E?OY<2J(Q=`0
+zt~6bH6wnK%0z5rs2`qW)Q`-La2b8hJS1t{OF(Mca;qlKAaAr(Fi_AMi?9hx`Gwb^e
+zLxY{l-*Lhx;TxNe4lV;h#=DZ9pk@q;zhHJJt28M@9Ofkoss*K>qo;0{Y^lQr1?G>^
+zAvB~Y_!9z7F((wi_3Q}0ZkhWdH)Fi}Yb^ei%-AIE^A#6g>piA(ed-sr-{0Ks{t)*~
+zi;6c$zathl=t<RX^E7#X7TUCXbUIQ)GMKvcK16IhpB=}+d(Xnq4ei#p!(;dk^W{-N
+z8~=u=c+J)hahI6$1f17*Dut7W{)bTkN)cG=ycvsklib8DhyZ(8D>$3}t8eq^&U$OD
+zj}0!3IVPf`U|s4!1Jkta-Cly_h3(#_3k`yLiJ0tlf8vD#m{2(>6>8HAY?jbxKabE_
+z>Ha;wfu=3VNw{U)DHVfO8YJjPU)N6c&Afe?_WdFKf&e9vmKODOq;)%myQKUPjUfx^
+z&bhtbN+q77w`%?KmOu4haon@Nf|nhH7^5P7xBK?`<J!*~8%#_w%RL(zRQ_l-WHeh)
+z@Y8u^B(3hzfu;A=-FF4p9v8C?W)((p*Qi@1C`)je?)X<pr+V49s+mfDmHIUMqpDmr
+zq&f_rt1@_Kicn`IEP*i?=DL_5$URXQbKxo7>v_A?8*;NhQdTbfDGx!|`rvvvD=v{y
+z&u^1Op*Hgnt>Z!GLxb`@m2a8M?Ju1|O)t*IaFrQba<}MmB-&P)ud{z^4F9Gi4|P>o
+z<XtQw{o|CdH18knkIOB21%(G@BvLUL+`3A;Pv{?AI08r+h(6csoqpualF)Q<NxVt1
+z`Rcni*RHD?<OdW3*$9Wx{Ud|bb3!(>A-T|wMYwB(_Zy?DN1!lg!5<Rl;ZW1(q@Jqx
+z0vQd2SE*Br8ZU7B*ONb^a88;7-CGg7BVUsuCU>UTUOD^@v0cEf-I4|+sA6DngoRwv
+zh?U0fR_2Y#T|Am=RrOEtC6rE}P>ZVWL+b9sUmXhPz!LCta{s{KLoV6}w0FoTGJ~H3
+z`oWz;e`(Y2lAR(`(!0ONl@}JVYB4a2%kg11c+ZuQ*L-N+txUwdSf-gZI#mhEQ|E-V
+z;)0Sx9^@XWMrmu8CkzH-6ZHttE*5*WfTQ&=WP^jXn(01QXkru|urk@dm1#I$<(VMU
+zW`D)JI<=K238)3Q!%3)$+m8r(p%+a+wITwxVEP2SoT4Q|ynXcZ!+^$}5v;bj9^5eC
+yi4Up;Gz`-rh|73(Z;k&CJob`#z7;`yjX+t;moOBMI|RIhLy(nJl&BCl4*Fl1GW6;I
+
+literal 0
+HcmV?d00001
+
+diff --git a/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_logo.png b/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_logo.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..9aafb7aab7dd2a8b6432d63b654fdf0ab2cb572b
+GIT binary patch
+literal 5174
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_logo_semi_grey.png b/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_logo_semi_grey.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..28d7712c917682ec080052c8e606b0a0894d4780
+GIT binary patch
+literal 4639
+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
+Cpx+Mw
+
+literal 0
+HcmV?d00001
+
+diff --git a/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_logo_semi_red.png b/smarttubetv/src/stflatdark/res/mipmap-nodpi/app_logo_semi_red.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..16277d3175e8bf3000369c1ffeac6bd2a6f3fe10
+GIT binary patch
+literal 5368
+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
+EAF*v?CjbBd
+
+literal 0
+HcmV?d00001
+
+diff --git a/smarttubetv/src/stflatdark/res/values/strings.xml b/smarttubetv/src/stflatdark/res/values/strings.xml
+new file mode 100644
+index 0000000..1de2b22
+--- /dev/null
++++ b/smarttubetv/src/stflatdark/res/values/strings.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string translatable="false" name="app_name"><![CDATA[SmartTube FlatDark]]></string>
++    <string translatable="false" name="browse_title"><![CDATA[SmartTube FlatDark]]></string>
++</resources>
